@@ -1,0 +1,205 @@
+
+import makeWASocket, {
+  DisconnectReason,
+  useMultiFileAuthState
+} from "@whiskeysockets/baileys";
+
+import pino from "pino";
+
+const PREFIX = ".";
+const cooldowns = new Map();
+
+function getText(msg) {
+  const m = msg.message;
+  return (
+    m?.conversation ||
+    m?.extendedTextMessage?.text ||
+    m?.imageMessage?.caption ||
+    m?.videoMessage?.caption ||
+    ""
+  ).trim();
+}
+
+async function startBot() {
+  const { state, saveCreds } =
+    await useMultiFileAuthState("./auth_info");
+
+  const sock = makeWASocket({
+    auth: state,
+    logger: pino({ level: "silent" }),
+    printQRInTerminal: true,
+    markOnlineOnConnect: false
+  });
+
+  sock.ev.on("creds.update", saveCreds);
+
+  sock.ev.on("connection.update", (update) => {
+    const { connection, lastDisconnect } = update;
+
+    if (connection === "open") {
+      console.log("🏴‍☠️ DAVE-BOT CONNECTED!");
+    }
+
+    if (connection === "close") {
+      const code =
+        lastDisconnect?.error?.output?.statusCode;
+
+      if (code !== DisconnectReason.loggedOut) {
+        setTimeout(startBot, 5000);
+      } else {
+        console.log("Session logged out. Reconnect manually.");
+      }
+    }
+  });
+
+  sock.ev.on("messages.upsert", async ({ messages }) => {
+    for (const msg of messages) {
+      if (!msg.message || msg.key.fromMe) continue;
+
+      const jid = msg.key.remoteJid;
+      const text = getText(msg);
+
+      if (!text.startsWith(PREFIX)) continue;
+
+      const [command, ...args] =
+        text.slice(1).split(/\s+/);
+
+      try {
+        if (command === "menu") {
+          await sock.sendMessage(jid, {
+            text: `
+🏴‍☠️ D A V E - B O T
+      PIRATE EDITION
+
+⚔️ GROUP COMMANDS
+.menu
+.ping
+.tagall
+.kick @user
+.groupinfo
+
+🛡️ SECURITY
+.antispam
+.antilink
+.antiflood
+.warn
+
+🎭 ENTERTAINMENT
+.sticker
+.toimg
+.translate
+
+👑 OWNER
+.owner
+.runtime
+
+⚓ DAVE-BOT
+Your Group Assistant
+            `
+          });
+        }
+
+        else if (command === "ping") {
+          await sock.sendMessage(jid, {
+            text: "🏴‍☠️ PONG! DAVE-BOT IS ACTIVE."
+          });
+        }
+
+        else if (command === "groupinfo") {
+          if (!jid.endsWith("@g.us")) continue;
+
+          const group = await sock.groupMetadata(jid);
+
+          await sock.sendMessage(jid, {
+            text:
+              `🏴‍☠️ ${group.subject}\n` +
+              `👥 Members: ${group.participants.length}\n` +
+              `👑 Admins: ${group.participants.filter(p => p.admin).length}`
+          });
+        }
+
+        else if (
+          ["tagall", "kick"].includes(command)
+        ) {
+          if (!jid.endsWith("@g.us")) continue;
+
+          const group = await sock.groupMetadata(jid);
+          const sender = msg.key.participant;
+
+          const admin = group.participants.some(
+            p => p.id === sender && p.admin
+          );
+
+          if (!admin) {
+            await sock.sendMessage(jid, {
+              text: "⛔ Admins only!"
+            });
+            continue;
+          }
+
+          if (command === "tagall") {
+            const lastUsed = cooldowns.get(jid) || 0;
+
+            if (Date.now() - lastUsed < 60000) {
+              await sock.sendMessage(jid, {
+                text: "⏳ Wait before using tagall again."
+              });
+              continue;
+            }
+
+            cooldowns.set(jid, Date.now());
+
+            const members = group.participants.map(
+              p => p.id
+            );
+
+            await sock.sendMessage(jid, {
+              text:
+                `🏴‍☠️ ATTENTION PIRATE CREW!\n\n` +
+                (args.join(" ") || "Tout moun, tanpri gade mesaj sa a!"),
+              mentions: members
+            });
+          }
+
+          if (command === "kick") {
+            const mentioned =
+              msg.message?.extendedTextMessage
+                ?.contextInfo?.mentionedJid || [];
+
+            if (mentioned.length !== 1) {
+              await sock.sendMessage(jid, {
+                text: "Use: .kick @user"
+              });
+              continue;
+            }
+
+            const target = group.participants.find(
+              p => p.id === mentioned[0]
+            );
+
+            if (!target || target.admin) {
+              await sock.sendMessage(jid, {
+                text: "Cannot remove this member."
+              });
+              continue;
+            }
+
+            await sock.groupParticipantsUpdate(
+              jid,
+              [mentioned[0]],
+              "remove"
+            );
+          }
+        }
+      } catch (error) {
+        console.error("Command error:", error);
+
+        await sock.sendMessage(jid, {
+          text: "⚠️ An error occurred. Check bot permissions."
+        });
+      }
+    }
+  });
+}
+
+startBot().catch(console.error);
